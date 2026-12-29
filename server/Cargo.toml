@@ -1,0 +1,11 @@
+[package]
+name = "nix-bin-server"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "nix-bin-server"
+test = false
+
+[lints]
+workspace = true
