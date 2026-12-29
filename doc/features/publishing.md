@@ -1,0 +1,76 @@
+# Publishing
+
+## Requirements
+
+- Allow users to select Nix store paths and publish their runtime closures.
+- Skip paths signed by configured upstream cache keys.
+- Reject uploads signed by configured upstream cache keys or carrying invalid signatures that claim those keys.
+- Compress NARs with Zstandard on the client and upload them with the metadata needed for Nix binary-cache compatibility.
+- Authenticate uploads and support use in GitHub Actions.
+- Report upload errors and support retrying failed uploads.
+- Show upload progress and speed in an interactive terminal.
+- Report each successfully uploaded path and its compressed archive size.
+- Keep memory use bounded without buffering whole NARs in memory.
+
+## User Scenarios
+
+### 1. User publishes a package from the current system
+
+1. Start an empty cache with upload credentials and create an `opossum-message` executable in the local Nix store. Its runtime closure contains a shell. Neither path is marked for upstream skipping.
+2. Publish the executable's store path using the credentials.
+3. Check that the command succeeds and that the cache serves metadata and an archive for every path in the runtime closure.
+4. Check that the executable's metadata lists its runtime references.
+5. Check that non-interactive output identifies each uploaded path and its compressed archive size, without progress updates or a total size.
+
+### 2. User republishes a package already in the cache
+
+1. Start an empty cache with upload credentials and create a signed store path with no runtime dependencies. Publish the path and check that it is available from the cache.
+2. Publish the same path again, while observing the requests sent to the cache.
+3. Check that the command succeeds without uploading the NAR again.
+4. Check that the path is still available from the cache.
+
+### 3. User submits a duplicate upload
+
+1. Start an empty cache with upload credentials and create a signed store path with no runtime dependencies. Prepare a valid upload for the path.
+2. Submit the upload directly to the cache and check that it succeeds.
+3. Submit the same upload again and check that it succeeds.
+4. Check that the published metadata and archive are unchanged and that the entry retains its original age.
+
+### 4. User publishes a package with an upstream-cached dependency
+
+1. Start an empty cache with upload credentials. Create a locally signed `opossum-message` executable whose runtime closure includes a shell.
+2. Mark the shell with a valid signature from a configured upstream cache, such as `cache.nixos.org`. The executable has no configured upstream signature.
+3. Publish the executable's store path while observing uploads to the cache.
+4. Check that the command succeeds and uploads the executable, but does not upload the shell.
+5. Check that the executable's metadata still lists the shell as a runtime reference.
+
+### 5. User submits an upstream-signed upload
+
+1. Start an empty cache configured with an upstream public key and prepare a valid upload signed by its corresponding key.
+2. Submit the upload directly to the cache.
+3. Check that the cache rejects the upload and stores neither the metadata nor the archive.
+
+### 6. User submits an upload with an invalid upstream signature
+
+1. Start an empty cache configured with an upstream public key and prepare an upload with an invalid signature claiming that key.
+2. Submit the upload directly to the cache.
+3. Check that the cache rejects the upload and stores neither the metadata nor the archive.
+
+### 7. User publishes package using upload token from environment
+
+1. Start an empty cache with upload credentials and create a signed store path.
+2. Set `NIX_BIN_UPLOAD_TOKEN` to the upload token and publish the path without a `--token` argument.
+3. Check that publishing succeeds and the path is available from the cache.
+
+### 8. User watches an upload in an interactive terminal
+
+1. Start an empty cache with upload credentials and create a store path. Arrange for the upload to take long enough to observe.
+2. Publish the path in an interactive terminal.
+3. Check that a Braille spinner appears before the path and upload speed appears after it while the upload is in progress.
+4. Check that, after the upload succeeds, the progress line is replaced by a line with a check mark, the path and the compressed archive size.
+
+## Open questions
+
+- How should the client select paths, configure credentials and control compression concurrency?
+- How should the client behave when upstream signatures or server availability are uncertain?
+- How should publisher authorization and NAR contents be verified before an entry is made available?

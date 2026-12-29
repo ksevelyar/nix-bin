@@ -1,8 +1,49 @@
-[workspace]
-members = ["client", "server", "tests"]
-resolver = "3"
+[package]
+name = "nix-bin"
+version = "0.1.0"
+edition = "2024"
+description = "A lightweight Nix binary cache for resource-constrained servers"
+license = "MIT"
+repository = "https://github.com/ksevelyar/nix-bin"
+readme = "readme.md"
 
-[workspace.lints.clippy]
+[package.metadata.release]
+pre-release-commit-message = "release {{version}}"
+tag-message = "release {{version}}"
+
+[[package.metadata.release.pre-release-replacements]]
+file = "changelog.md"
+search = "^## Unreleased$"
+replace = "## {{version}}"
+
+[lib]
+test = false
+doctest = false
+
+[[bin]]
+name = "nix-bin"
+test = false
+
+[[bin]]
+name = "nix-bin-server"
+test = false
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["multipart"] }
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+ed25519-dalek = "2"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["multipart", "rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
+
+[lints.clippy]
 pedantic = { level = "deny", priority = -1 }
 missing_panics_doc = "allow"
 cast_precision_loss = "allow"
