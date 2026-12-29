@@ -41,8 +41,8 @@
           set -euo pipefail
           cargo fmt --all -- --check
           cargo clippy --locked --all-features --workspace -- -D warnings
-          cargo test --locked --workspace
-          nix build
+          nix build --out-link target/feature-test-bin
+          NIX_BIN_DIR="$PWD/target/feature-test-bin/bin" cargo test --locked --workspace
         '')
       ];
     };

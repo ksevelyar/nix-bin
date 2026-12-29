@@ -1,5 +1,5 @@
 [workspace]
-members = ["client", "server"]
+members = ["client", "server", "tests"]
 resolver = "3"
 
 [workspace.lints.clippy]
