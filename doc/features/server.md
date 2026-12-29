@@ -14,6 +14,16 @@
 - Coordinate uploads, eviction and downloads so concurrent operations do not corrupt the cache.
 
 
+## User Scenarios
+
+### 1. User uses a package from the binary cache
+
+1. Start a cache containing a signed `opossum-message` executable and its runtime closure. Set up a separate empty Nix store that trusts the signing key and has no other binary caches configured.
+2. Ask Nix to copy the executable's store path from the cache into the separate store.
+3. Check that the copy succeeds without building the executable or its dependencies.
+4. Check that every path in the closure is present and valid in the separate store.
+5. Run the executable and check that it prints `The opossum screams from the bin...`.
+
 ## Open questions
 - How should FIFO ordering, storage reservations and hard disk limits interact with concurrent uploads?
 - How should the server verify NAR contents, metadata and publisher authorization before making entries available?
