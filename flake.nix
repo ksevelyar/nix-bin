@@ -44,6 +44,7 @@
         cargo
         cargo-release
         clippy
+        nix
         rust-analyzer
         rustc
         rustfmt
@@ -53,8 +54,8 @@
           set -euo pipefail
           cargo fmt --all -- --check
           cargo clippy --locked --all-features --all-targets -- -D warnings
-          nix build --out-link target/feature-test-bin
-          NIX_BIN_DIR="$PWD/target/feature-test-bin/bin" cargo test --locked
+          nix build --no-link
+          cargo test --locked
         '')
       ];
     };

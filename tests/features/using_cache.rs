@@ -11,7 +11,7 @@ fn user_configures_storage_directory_through_environment_variable() -> Result<()
     let file = files.path().join("package");
     fs::write(&file, "cached package")?;
     let package = fixture.add_file(&file)?;
-    run(&mut Client::create(&server, &fixture)?.publish(&package))?;
+    run(&mut Client::create(&server, &fixture).publish(&package))?;
 
     let hash = package
         .strip_prefix("/nix/store/")
@@ -57,7 +57,7 @@ fn user_uses_unsigned_package_signed_by_cache_server() -> Result<()> {
     );
     assert!(source_info[&package]["ca"].is_null());
     let server = Server::start(&[], None)?;
-    run(&mut Client::create(&server, &fixture)?.publish(&package))?;
+    run(&mut Client::create(&server, &fixture).publish(&package))?;
 
     let hash = package
         .strip_prefix("/nix/store/")
@@ -113,7 +113,7 @@ fn user_uses_package_from_binary_cache() -> Result<()> {
     let fixture = Fixture::create()?;
     let package = fixture.build_opossum()?;
     let server = Server::start(&[], None)?;
-    let client = Client::create(&server, &fixture)?;
+    let client = Client::create(&server, &fixture);
     let expected_closure = run(Command::new("nix-store").args([
         "--store",
         &fixture.publisher_store,

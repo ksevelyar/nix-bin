@@ -77,7 +77,10 @@ async fn main() -> Result<()> {
         let compressed_size = publish(&client, &server, &token, &store_path, metadata)
             .await
             .with_context(|| format!("failed to publish {store_path}"))?;
-        println!("✓ {store_path} {}", format_size(compressed_size as f64));
+        let name = store_path
+            .strip_prefix("/nix/store/")
+            .context("invalid store path")?;
+        println!("{name} {}", format_size(compressed_size as f64));
     }
     Ok(())
 }
@@ -142,17 +145,17 @@ async fn publish(
     let response = if stdout().is_terminal() {
         let started = Instant::now();
         let mut interval = tokio::time::interval(Duration::from_millis(250));
-        let frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-        let mut frame = 0;
+        let name = path
+            .strip_prefix("/nix/store/")
+            .context("invalid store path")?;
         let response = loop {
             tokio::select! {
                 response = &mut request => break response,
                 _ = interval.tick() => {
                     let speed = uploaded.load(Ordering::Relaxed) as f64
                         / started.elapsed().as_secs_f64().max(0.001);
-                    write!(stdout(), "\r\x1b[2K{} {path} {}/s", frames[frame], format_size(speed))?;
+                    write!(stdout(), "\r\x1b[2K{name} {}/s", format_size(speed))?;
                     stdout().flush()?;
-                    frame = (frame + 1) % frames.len();
                 }
             }
         };

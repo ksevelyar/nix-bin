@@ -43,6 +43,13 @@ tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["io"] }
 
+[dev-dependencies]
+criterion = "0.8"
+
+[[bench]]
+name = "publishing"
+harness = false
+
 [lints.clippy]
 pedantic = { level = "deny", priority = -1 }
 missing_panics_doc = "allow"

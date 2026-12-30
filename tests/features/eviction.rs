@@ -10,7 +10,7 @@ use tempfile::TempDir;
 fn user_publishes_package_when_cache_is_full() -> Result<()> {
     let server = Server::start(&["--storage-limit", "3MiB"], None)?;
     let fixture = Fixture::create()?;
-    let client = Client::create(&server, &fixture)?;
+    let client = Client::create(&server, &fixture);
     let files = tempfile::tempdir()?;
     let (a, a_size) = create_path(&fixture, &files, "a", 1_150_000, 1)?;
     let (b, b_size) = create_path(&fixture, &files, "b", 1_150_000, 2)?;
@@ -76,7 +76,7 @@ fn user_publishes_package_when_cache_is_full() -> Result<()> {
 fn user_publishes_package_that_exceeds_storage_limit() -> Result<()> {
     let server = Server::start(&["--storage-limit", "2MiB"], None)?;
     let fixture = Fixture::create()?;
-    let client = Client::create(&server, &fixture)?;
+    let client = Client::create(&server, &fixture);
     let files = tempfile::tempdir()?;
     let (a, a_size) = create_path(&fixture, &files, "a", 1_150_000, 4)?;
     let (b, b_size) = create_path(&fixture, &files, "b", 2_250_000, 5)?;
@@ -98,7 +98,7 @@ fn user_publishes_package_that_exceeds_storage_limit() -> Result<()> {
 fn user_configures_storage_limit_through_environment_variable() -> Result<()> {
     let server = Server::start(&[], Some("2MiB"))?;
     let fixture = Fixture::create()?;
-    let client = Client::create(&server, &fixture)?;
+    let client = Client::create(&server, &fixture);
     let files = tempfile::tempdir()?;
     let (package, size) = create_path(&fixture, &files, "oversized", 2_250_000, 6)?;
     assert!(size > 2 * 1024 * 1024);

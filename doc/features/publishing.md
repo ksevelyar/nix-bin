@@ -9,7 +9,7 @@
 - Authenticate uploads and support use in GitHub Actions.
 - Report upload errors and support retrying failed uploads.
 - Show upload progress and speed in an interactive terminal.
-- Report each successfully uploaded path and its compressed archive size.
+- Report each successfully uploaded store name and its compressed archive size.
 - Keep memory use bounded without buffering whole NARs in memory.
 
 ## User Scenarios
@@ -20,7 +20,7 @@
 2. Publish the executable's store path using the credentials.
 3. Check that the command succeeds and that the cache serves metadata and an archive for every path in the runtime closure.
 4. Check that the executable's metadata lists its runtime references.
-5. Check that non-interactive output identifies each uploaded path and its compressed archive size, without progress updates or a total size.
+5. Check that non-interactive output has one line per uploaded path in the form `<store-name> <compressed-size>`.
 
 ### 2. User republishes a package already in the cache
 
@@ -66,8 +66,8 @@
 
 1. Start an empty cache with upload credentials and create a store path. Arrange for the upload to take long enough to observe.
 2. Publish the path in an interactive terminal.
-3. Check that a Braille spinner appears before the path and upload speed appears after it while the upload is in progress.
-4. Check that, after the upload succeeds, the progress line is replaced by a line with a check mark, the path and the compressed archive size.
+3. Check that upload progress appears in the form `<store-name> <speed>/s`.
+4. Check that, after the upload succeeds, the progress line is replaced by a line in the form `<store-name> <compressed-size>`.
 
 ## Open questions
 

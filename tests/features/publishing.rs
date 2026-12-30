@@ -1,4 +1,4 @@
-use super::support::{Client, Fixture, Result, Server, UPLOAD_TOKEN, get_binary_path, run};
+use super::support::{Client, Fixture, Result, Server, UPLOAD_TOKEN, run};
 use std::collections::BTreeSet;
 use std::fs::{self, File, FileTimes};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -12,7 +12,7 @@ fn user_publishes_package_from_current_system() -> Result<()> {
     let fixture = Fixture::create()?;
     let package = fixture.build_opossum()?;
     let server = Server::start(&[], None)?;
-    let client = Client::create(&server, &fixture)?;
+    let client = Client::create(&server, &fixture);
     let expected_references = run(Command::new("nix-store").args([
         "--store",
         &fixture.publisher_store,
@@ -34,15 +34,14 @@ fn user_publishes_package_from_current_system() -> Result<()> {
     let lines: Vec<_> = output.lines().collect();
     assert_eq!(lines.len(), expected_closure.lines().count());
     for path in expected_closure.lines() {
+        let name = path
+            .strip_prefix("/nix/store/")
+            .ok_or("invalid store path")?;
         let line = lines
             .iter()
-            .find_map(|line| line.strip_prefix(&format!("✓ {path} ")))
+            .find_map(|line| line.strip_prefix(&format!("{name} ")))
             .ok_or("missing uploaded path")?;
-        let hash = path
-            .strip_prefix("/nix/store/")
-            .and_then(|name| name.split_once('-'))
-            .ok_or("invalid store path")?
-            .0;
+        let hash = name.split_once('-').ok_or("invalid store path")?.0;
         let metadata =
             fs::read_to_string(server.get_storage_path().join(format!("{hash}.narinfo")))?;
         let compressed_size: u64 = metadata
@@ -110,7 +109,7 @@ fn user_publishes_package_using_upload_token_from_environment() -> Result<()> {
     fs::write(&file, "cached package")?;
     let package = fixture.add_file(&file)?;
     let server = Server::start(&[], None)?;
-    run(Command::new(get_binary_path("nix-bin")?)
+    run(Command::new(env!("CARGO_BIN_EXE_nix-bin"))
         .args(["--server", &server.url, &package])
         .env("NIX_REMOTE", &fixture.publisher_store)
         .env("NIX_BIN_UPLOAD_TOKEN", UPLOAD_TOKEN)
@@ -150,7 +149,7 @@ fn user_publishes_package_with_upstream_cached_dependency() -> Result<()> {
         .arg(&secret_path)
         .arg(&shell))?;
     let server = Server::start(&[], None)?;
-    let mut command = Client::create(&server, &fixture)?.publish(&package);
+    let mut command = Client::create(&server, &fixture).publish(&package);
     command.env(
         "NIX_BIN_SKIP_SIGNED_BY",
         format!(
@@ -205,12 +204,12 @@ fn user_republishes_package_already_in_cache() -> Result<()> {
     fs::write(&file, "cached package")?;
     let package = fixture.add_file(&file)?;
     let mut server = Server::start(&[], None)?;
-    run(&mut Client::create(&server, &fixture)?.publish(&package))?;
+    run(&mut Client::create(&server, &fixture).publish(&package))?;
 
     let upstream = server.url.clone();
     let listener = TcpListener::bind("127.0.0.1:0")?;
     server.url = format!("http://{}", listener.local_addr()?);
-    let mut command = Client::create(&server, &fixture)?.publish(&package);
+    let mut command = Client::create(&server, &fixture).publish(&package);
     let (output, uploads) = observe_upload_requests(listener, &upstream, &mut command)?;
     assert_eq!(uploads, 0);
     assert!(
@@ -370,7 +369,7 @@ fn user_watches_upload_in_interactive_terminal() -> Result<()> {
     });
     let command = format!(
         "'{}' --server '{}' --token '{}' '{}'",
-        get_binary_path("nix-bin")?.display(),
+        env!("CARGO_BIN_EXE_nix-bin"),
         proxy_url,
         UPLOAD_TOKEN,
         package
@@ -387,20 +386,18 @@ fn user_watches_upload_in_interactive_terminal() -> Result<()> {
         String::from_utf8_lossy(&output.stdout)
     );
     let output = String::from_utf8(output.stdout)?;
-    assert!(output.contains(&format!("⠋ {package} ")));
-    assert!(output.contains(&format!("⠙ {package} ")));
-    assert!(output.contains("/s"));
-    let hash = package
+    let name = package
         .strip_prefix("/nix/store/")
-        .and_then(|name| name.split_once('-'))
-        .ok_or("invalid store path")?
-        .0;
+        .ok_or("invalid store path")?;
+    assert!(output.matches(&format!("\r\u{1b}[2K{name} ")).count() >= 3);
+    assert!(output.contains("/s"));
+    let hash = name.split_once('-').ok_or("invalid store path")?.0;
     let metadata = fs::read_to_string(server.get_storage_path().join(format!("{hash}.narinfo")))?;
     let compressed_size = metadata
         .lines()
         .find_map(|line| line.strip_prefix("FileSize: "))
         .ok_or("missing compressed size")?;
-    assert!(output.contains(&format!("\r\u{1b}[2K✓ {package} {compressed_size} B")));
+    assert!(output.contains(&format!("\r\u{1b}[2K{name} {compressed_size} B")));
     Ok(())
 }
 

@@ -31,7 +31,7 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
         drop(listener);
-        let mut command = Command::new(get_binary_path("nix-bin-server")?);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nix-bin-server"));
         command.args([
             "--listen",
             &address.to_string(),
@@ -86,22 +86,17 @@ impl Drop for Server {
 }
 
 pub struct Client<'a> {
-    executable: PathBuf,
     server: &'a Server,
     fixture: &'a Fixture,
 }
 
 impl<'a> Client<'a> {
-    pub fn create(server: &'a Server, fixture: &'a Fixture) -> Result<Self> {
-        Ok(Self {
-            executable: get_binary_path("nix-bin")?,
-            server,
-            fixture,
-        })
+    pub fn create(server: &'a Server, fixture: &'a Fixture) -> Self {
+        Self { server, fixture }
     }
 
     pub fn publish(&self, path: &str) -> Command {
-        let mut command = Command::new(&self.executable);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nix-bin"));
         command.args(["--server", &self.server.url, "--token", UPLOAD_TOKEN, path]);
         command.env("NIX_REMOTE", &self.fixture.publisher_store);
         command.env("NIX_BIN_SKIP_SIGNED_BY", "");
@@ -202,13 +197,6 @@ impl Fixture {
             .args(["--recursive", package]))?;
         Ok(())
     }
-}
-
-pub fn get_binary_path(name: &str) -> Result<PathBuf> {
-    let directory = std::env::var_os("NIX_BIN_DIR").ok_or_else(|| {
-        io::Error::other("NIX_BIN_DIR must point to the client and server binaries")
-    })?;
-    Ok(PathBuf::from(directory).join(name))
 }
 
 pub fn run(command: &mut Command) -> Result<String> {
