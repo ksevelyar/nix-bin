@@ -8,8 +8,10 @@ use axum::{
 };
 use futures_util::stream;
 use nix_bin::signatures::{CacheSigningKey, SignatureStatus, UpstreamKey};
-use std::{io, sync::Arc};
-use tokio::sync::Mutex;
+use std::{
+    io,
+    sync::{Arc, Mutex},
+};
 use tokio_util::io::{ReaderStream, StreamReader};
 
 pub struct State {
@@ -27,7 +29,11 @@ pub async fn serve_narinfo(
     AxumState(state): AxumState<Arc<State>>,
     Path(name): Path<String>,
 ) -> Response {
-    let metadata = state.storage.lock().await.read_metadata(&name);
+    let metadata = state
+        .storage
+        .lock()
+        .expect("storage lock poisoned")
+        .read_metadata(&name);
     match metadata.and_then(|data| {
         data.map(|data| state.signing_key.sign_narinfo(&data))
             .transpose()
@@ -42,7 +48,7 @@ pub async fn serve_archive(
     AxumState(state): AxumState<Arc<State>>,
     Path(name): Path<String>,
 ) -> Response {
-    match Storage::download(Arc::clone(&state.storage), &name).await {
+    match Storage::download(&state.storage, &name) {
         Ok(Some(file)) => Body::from_stream(ReaderStream::new(file)).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
@@ -96,5 +102,5 @@ async fn receive_upload(state: &State, mut multipart: Multipart) -> Result<bool>
         }
     });
     let reader = StreamReader::new(Box::pin(chunks));
-    state.storage.lock().await.store(upload, reader).await
+    Storage::store(Arc::clone(&state.storage), upload, reader).await
 }

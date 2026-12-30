@@ -4,26 +4,22 @@ use nix_bin::signatures::{self, SignatureStatus, UpstreamKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fmt::Write as _,
     fs,
     io::Write as _,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context as TaskContext, Poll},
 };
 use tempfile::NamedTempFile;
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf},
-    sync::{Mutex, OwnedMutexGuard},
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Upload {
     store_path: String,
     info: PathInfo,
-    compressed_size: u64,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +57,7 @@ pub struct Storage {
     limit: u64,
     used: u64,
     entries: VecDeque<Entry>,
+    downloads: HashMap<String, usize>,
 }
 
 impl Storage {
@@ -112,43 +109,33 @@ impl Storage {
             limit,
             used,
             entries,
+            downloads: HashMap::new(),
         };
         storage.evict_until_fits(0)?;
         Ok(storage)
     }
 
     pub async fn store(
-        &mut self,
+        storage: Arc<Mutex<Self>>,
         upload: Upload,
         mut reader: impl AsyncRead + Unpin,
     ) -> Result<bool> {
         validate_upload(&upload)?;
         let nar_hash = signatures::convert_to_nix32(&upload.info.nar_hash)?;
         let metadata_name = format!("{}.narinfo", &parse_store_name(&upload.store_path)?[..32]);
-        if let Some(entry) = self
-            .entries
-            .iter()
-            .find(|entry| entry.metadata == metadata_name)
-        {
-            let existing = fs::read_to_string(self.directory.join(&entry.metadata))?;
-            ensure!(
-                matches_upload_metadata(&existing, &upload, &nar_hash)
-                    && self.directory.join("nar").join(&entry.archive).is_file(),
-                "conflicting cache entry"
-            );
-            return Ok(false);
-        }
-        let expected_metadata = render_narinfo(&upload, &nar_hash, &"0".repeat(52))?;
-        let metadata_size = u64::try_from(expected_metadata.len())?;
-        let required = upload
-            .compressed_size
-            .checked_add(metadata_size)
-            .context("upload size overflow")?;
-        ensure!(required <= self.limit, "entry exceeds storage limit");
-        self.evict_until_fits(required)?;
-
-        let temporary = NamedTempFile::new_in(&self.directory)?;
-        let mut file = tokio::fs::File::from_std(temporary.reopen()?);
+        let temporary = {
+            let state = storage.lock().expect("storage lock poisoned");
+            if state.contains_upload(&metadata_name, &upload, &nar_hash)? {
+                return Ok(false);
+            }
+            NamedTempFile::new_in(&state.directory)?
+        };
+        let mut incoming = IncomingUpload {
+            file: Some(tokio::fs::File::from_std(temporary.reopen()?)),
+            temporary: Some(temporary),
+            storage: Arc::clone(&storage),
+            reserved: 0,
+        };
         let mut hash = Sha256::new();
         let mut received = 0_u64;
         let mut buffer = vec![0_u8; 65536];
@@ -157,57 +144,99 @@ impl Storage {
             if count == 0 {
                 break;
             }
-            received = received
-                .checked_add(u64::try_from(count)?)
-                .context("archive size overflow")?;
-            ensure!(
-                received <= upload.compressed_size,
-                "archive exceeds declared size"
-            );
+            let size = u64::try_from(count)?;
+            {
+                let mut state = storage.lock().expect("storage lock poisoned");
+                state.reserve(size)?;
+                incoming.reserved += size;
+            }
+            let file = incoming.file.as_mut().context("missing temporary file")?;
             file.write_all(&buffer[..count]).await?;
+            file.flush().await?;
+            received += size;
             hash.update(&buffer[..count]);
         }
-        file.flush().await?;
-        drop(file);
-        ensure!(received == upload.compressed_size, "archive size mismatch");
+        drop(incoming.file.take());
         let file_hash =
             signatures::convert_to_nix32(&format!("sha256-{}", STANDARD.encode(hash.finalize())))?;
         let archive = format!("{file_hash}.nar.zst");
-        let narinfo = render_narinfo(&upload, &nar_hash, &file_hash)?;
-        ensure!(
-            u64::try_from(narinfo.len())? == metadata_size,
-            "metadata size changed"
-        );
-        let mut metadata_file = NamedTempFile::new_in(&self.directory)?;
+        let narinfo = render_narinfo(&upload, &nar_hash, &file_hash, received)?;
+        let metadata_size = u64::try_from(narinfo.len())?;
+        let mut state = storage.lock().expect("storage lock poisoned");
+        if state.contains_upload(&metadata_name, &upload, &nar_hash)? {
+            return Ok(false);
+        }
+        state.reserve(metadata_size)?;
+        incoming.reserved += metadata_size;
+        let mut metadata_file = NamedTempFile::new_in(&state.directory)?;
         metadata_file.write_all(narinfo.as_bytes())?;
-        let archive_path = self.directory.join("nar").join(&archive);
-        let new_archive = !archive_path.exists();
-        if new_archive {
-            temporary.persist(&archive_path)?;
-            self.used += received;
+        let metadata_path = state.directory.join(&metadata_name);
+        metadata_file
+            .persist(&metadata_path)
+            .map_err(|error| error.error)?;
+        let archive_path = state.directory.join("nar").join(&archive);
+        let temporary = incoming
+            .temporary
+            .take()
+            .context("missing temporary file")?;
+        if archive_path.exists() {
+            drop(temporary);
+            state.used -= received;
+        } else if let Err(error) = temporary.persist(&archive_path) {
+            drop(error.file);
+            fs::remove_file(metadata_path)?;
+            return Err(error.error.into());
         }
-        if let Err(error) = metadata_file.persist(self.directory.join(&metadata_name)) {
-            if new_archive && fs::remove_file(&archive_path).is_ok() {
-                self.used -= received;
-            }
-            return Err(error.into());
-        }
-        self.used += metadata_size;
-        self.entries.push_back(Entry {
+        incoming.reserved = 0;
+        state.entries.push_back(Entry {
             metadata: metadata_name,
             archive,
         });
         Ok(true)
     }
 
+    fn contains_upload(
+        &self,
+        metadata_name: &str,
+        upload: &Upload,
+        nar_hash: &str,
+    ) -> Result<bool> {
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| entry.metadata == metadata_name)
+        {
+            let existing = fs::read_to_string(self.directory.join(&entry.metadata))?;
+            ensure!(
+                matches_upload_metadata(&existing, upload, nar_hash)
+                    && self.directory.join("nar").join(&entry.archive).is_file(),
+                "conflicting cache entry"
+            );
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn reserve(&mut self, size: u64) -> Result<()> {
+        ensure!(size <= self.limit, "entry exceeds storage limit");
+        self.evict_until_fits(size)?;
+        self.used += size;
+        Ok(())
+    }
+
     fn evict_until_fits(&mut self, required: u64) -> Result<()> {
         while self.used > self.limit - required {
-            let entry = self.entries.front().context("not enough space in cache")?;
+            let index = self
+                .entries
+                .iter()
+                .position(|entry| !self.downloads.contains_key(&entry.archive))
+                .context("not enough space in cache")?;
+            let entry = &self.entries[index];
             let metadata = self.directory.join(&entry.metadata);
             let metadata_size = fs::metadata(&metadata)?.len();
             fs::remove_file(metadata)?;
             self.used -= metadata_size;
-            let entry = self.entries.pop_front().context("missing cache entry")?;
+            let entry = self.entries.remove(index).context("missing cache entry")?;
             if !self
                 .entries
                 .iter()
@@ -236,25 +265,71 @@ impl Storage {
         }
     }
 
-    pub async fn download(storage: Arc<Mutex<Self>>, name: &str) -> Result<Option<Download>> {
+    pub fn download(storage: &Arc<Mutex<Self>>, name: &str) -> Result<Option<Download>> {
         if !is_valid_archive_name(name) {
             return Ok(None);
         }
-        let guard = storage.lock_owned().await;
-        match tokio::fs::File::open(guard.directory.join("nar").join(name)).await {
-            Ok(file) => Ok(Some(Download {
-                file,
-                _guard: guard,
-            })),
+        let mut state = storage.lock().expect("storage lock poisoned");
+        match fs::File::open(state.directory.join("nar").join(name)) {
+            Ok(file) => {
+                *state.downloads.entry(name.to_owned()).or_default() += 1;
+                Ok(Some(Download {
+                    file: tokio::fs::File::from_std(file),
+                    _pin: DownloadPin {
+                        name: name.to_owned(),
+                        storage: Arc::clone(storage),
+                    },
+                }))
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
     }
 }
 
+struct IncomingUpload {
+    file: Option<tokio::fs::File>,
+    temporary: Option<NamedTempFile>,
+    storage: Arc<Mutex<Storage>>,
+    reserved: u64,
+}
+
+impl Drop for IncomingUpload {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let temporary = self.temporary.take();
+        let reserved = self.reserved;
+        if temporary.is_none() && reserved == 0 {
+            return;
+        }
+        let mut state = self.storage.lock().expect("storage lock poisoned");
+        drop(temporary);
+        state.used -= reserved;
+    }
+}
+
 pub struct Download {
     file: tokio::fs::File,
-    _guard: OwnedMutexGuard<Storage>,
+    _pin: DownloadPin,
+}
+
+struct DownloadPin {
+    name: String,
+    storage: Arc<Mutex<Storage>>,
+}
+
+impl Drop for DownloadPin {
+    fn drop(&mut self) {
+        let mut state = self.storage.lock().expect("storage lock poisoned");
+        let count = state
+            .downloads
+            .get_mut(&self.name)
+            .expect("missing download");
+        *count -= 1;
+        if *count == 0 {
+            state.downloads.remove(&self.name);
+        }
+    }
 }
 
 impl AsyncRead for Download {
@@ -355,7 +430,12 @@ fn matches_upload_metadata(metadata: &str, upload: &Upload, nar_hash: &str) -> b
         && field("References: ").unwrap_or("") == references
 }
 
-fn render_narinfo(upload: &Upload, nar_hash: &str, file_hash: &str) -> Result<String> {
+fn render_narinfo(
+    upload: &Upload,
+    nar_hash: &str,
+    file_hash: &str,
+    compressed_size: u64,
+) -> Result<String> {
     let references = upload
         .info
         .references
@@ -365,7 +445,7 @@ fn render_narinfo(upload: &Upload, nar_hash: &str, file_hash: &str) -> Result<St
         .join(" ");
     let mut metadata = format!(
         "StorePath: {}\nURL: nar/{file_hash}.nar.zst\nCompression: zstd\nFileHash: sha256:{file_hash}\nFileSize: {}\nNarHash: sha256:{nar_hash}\nNarSize: {}\nReferences: {references}\n",
-        upload.store_path, upload.compressed_size, upload.info.nar_size
+        upload.store_path, compressed_size, upload.info.nar_size
     );
     if let Some(deriver) = &upload.info.deriver {
         writeln!(metadata, "Deriver: {}", parse_store_name(deriver)?)?;

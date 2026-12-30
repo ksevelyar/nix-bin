@@ -1,12 +1,13 @@
 use anyhow::{Context, Result, bail, ensure};
+use bytes::Bytes;
 use clap::Parser;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use nix_bin::signatures::{
     DEFAULT_UPSTREAM_KEY, SignatureStatus, check_signatures, convert_to_nix32, parse_upstream_keys,
 };
 use reqwest::multipart::{Form, Part};
 use serde_json::{Value, json};
-use std::io::{IsTerminal, Write, stdout};
+use std::io::{self, IsTerminal, Write, stdout};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -122,16 +123,17 @@ async fn publish(
     metadata: Value,
 ) -> Result<u64> {
     let physical_path = store_root.join(path.trim_start_matches('/'));
-    let temporary = tempfile::NamedTempFile::new()?;
-    let compressed_file = temporary.reopen()?;
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut compressor = std::process::Command::new("zstd")
-            .args(["--quiet", "--stdout"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::from(compressed_file))
-            .spawn()
-            .context("failed to start zstd")?;
-        let mut input = compressor.stdin.take().context("missing zstd input")?;
+    let mut compressor = std::process::Command::new("zstd")
+        .args(["--quiet", "--stdout"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("failed to start zstd")?;
+    let mut input = compressor.stdin.take().context("missing zstd input")?;
+    let compressed = tokio::process::ChildStdout::from_std(
+        compressor.stdout.take().context("missing zstd output")?,
+    )?;
+    let encoding = tokio::task::spawn_blocking(move || -> Result<()> {
         let encoded = nix_archive::nar::encode_path(
             &mut input,
             &physical_path,
@@ -142,27 +144,28 @@ async fn publish(
         encoded.context("failed to encode NAR")?;
         ensure!(status.success(), "zstd failed");
         Ok(())
-    })
-    .await??;
-    let compressed_size = temporary.as_file().metadata()?.len();
-    let compressed = tokio::fs::File::open(temporary.path()).await?;
+    });
     let uploaded = Arc::new(AtomicU64::new(0));
     let progress = Arc::clone(&uploaded);
-    let stream = ReaderStream::new(compressed).inspect(move |chunk| {
-        if let Ok(chunk) = chunk {
-            progress.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-        }
-    });
+    let stream = ReaderStream::new(compressed)
+        .inspect(move |chunk| {
+            if let Ok(chunk) = chunk {
+                progress.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            }
+        })
+        .chain(stream::once(async move {
+            encoding
+                .await
+                .map_err(io::Error::other)?
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            Ok(Bytes::new())
+        }));
     let form = Form::new()
         .text(
             "metadata",
-            json!({"storePath": path, "info": metadata, "compressedSize": compressed_size})
-                .to_string(),
+            json!({"storePath": path, "info": metadata}).to_string(),
         )
-        .part(
-            "nar",
-            Part::stream_with_length(reqwest::Body::wrap_stream(stream), compressed_size),
-        );
+        .part("nar", Part::stream(reqwest::Body::wrap_stream(stream)));
     let request = client
         .post(format!("{}/upload", server.trim_end_matches('/')))
         .bearer_auth(token)
@@ -196,7 +199,7 @@ async fn publish(
         let status = response.status();
         bail!("upload failed ({status}): {}", response.text().await?);
     }
-    Ok(compressed_size)
+    Ok(uploaded.load(Ordering::Relaxed))
 }
 
 fn format_size(bytes: f64) -> String {

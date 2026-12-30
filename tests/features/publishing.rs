@@ -343,15 +343,11 @@ fn user_watches_upload_in_interactive_terminal() -> Result<()> {
             let mut request = String::new();
             reader.read_line(&mut request)?;
             let mut headers = String::new();
-            let mut content_length = 0;
             loop {
                 let mut line = String::new();
                 reader.read_line(&mut line)?;
                 if line == "\r\n" {
                     break;
-                }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
-                    content_length = value.trim().parse::<u64>().map_err(io::Error::other)?;
                 }
                 if !line.to_ascii_lowercase().starts_with("connection:") {
                     headers.push_str(&line);
@@ -362,7 +358,18 @@ fn user_watches_upload_in_interactive_terminal() -> Result<()> {
             }
             let mut target = TcpStream::connect(&upstream)?;
             write!(target, "{request}{headers}Connection: close\r\n\r\n")?;
-            io::copy(&mut reader.take(content_length), &mut target)?;
+            if request.starts_with("POST ") {
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line)?;
+                    target.write_all(line.as_bytes())?;
+                    let size = u64::from_str_radix(line.trim(), 16).map_err(io::Error::other)?;
+                    io::copy(&mut (&mut reader).take(size + 2), &mut target)?;
+                    if size == 0 {
+                        break;
+                    }
+                }
+            }
             io::copy(&mut target, &mut connection)?;
         }
         Ok(())

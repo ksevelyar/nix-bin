@@ -9,8 +9,10 @@ use axum::{
 };
 use clap::Parser;
 use nix_bin::signatures::{CacheSigningKey, DEFAULT_UPSTREAM_KEY, parse_upstream_keys};
-use std::{path::PathBuf, sync::Arc};
-use tokio::sync::Mutex;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 #[derive(Parser)]
 struct Arguments {
