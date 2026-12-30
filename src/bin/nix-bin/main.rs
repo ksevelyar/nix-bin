@@ -7,6 +7,7 @@ use nix_bin::signatures::{
 use reqwest::multipart::{Form, Part};
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Write, stdout};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,6 +55,7 @@ async fn main() -> Result<()> {
         );
     }
     let paths: std::collections::BTreeMap<String, Value> = serde_json::from_slice(&output.stdout)?;
+    let store_root = resolve_store_root().await?;
     let client = reqwest::Client::new();
     for (store_path, metadata) in paths {
         let nar_hash = metadata["narHash"].as_str().context("missing NAR hash")?;
@@ -74,7 +76,7 @@ async fn main() -> Result<()> {
         if is_cached(&client, &server, &store_path, &metadata).await? {
             continue;
         }
-        let compressed_size = publish(&client, &server, &token, &store_path, metadata)
+        let compressed_size = publish(&client, &server, &token, &store_path, &store_root, metadata)
             .await
             .with_context(|| format!("failed to publish {store_path}"))?;
         let name = store_path
@@ -85,38 +87,63 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+async fn resolve_store_root() -> Result<PathBuf> {
+    let output = Command::new("nix")
+        .args(["store", "info", "--json"])
+        .output()
+        .await
+        .context("failed to query Nix store")?;
+    ensure!(
+        output.status.success(),
+        "nix store info failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let info: Value = serde_json::from_slice(&output.stdout)?;
+    let url = info["url"].as_str().context("missing Nix store URL")?;
+    if url == "daemon" {
+        return Ok(PathBuf::from("/"));
+    }
+    let store = reqwest::Url::parse(url)?;
+    ensure!(store.scheme() == "local", "unsupported Nix store: {url}");
+    let mut root = PathBuf::from("/");
+    for (name, value) in store.query_pairs() {
+        ensure!(name == "root", "unsupported Nix store setting: {name}");
+        root = PathBuf::from(value.as_ref());
+    }
+    Ok(root)
+}
+
 async fn publish(
     client: &reqwest::Client,
     server: &str,
     token: &str,
     path: &str,
+    store_root: &Path,
     metadata: Value,
 ) -> Result<u64> {
-    let mut dump = Command::new("nix")
-        .args(["store", "dump-path", path])
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("failed to start nix store dump-path")?;
-    let dump_stdout: Stdio = dump
-        .stdout
-        .take()
-        .context("missing NAR stream")?
-        .try_into()?;
+    let physical_path = store_root.join(path.trim_start_matches('/'));
     let temporary = tempfile::NamedTempFile::new()?;
-    let mut compressor = Command::new("zstd")
-        .args(["--quiet", "--stdout"])
-        .stdin(dump_stdout)
-        .stdout(Stdio::from(temporary.reopen()?))
-        .kill_on_drop(true)
-        .spawn()
-        .context("failed to start zstd")?;
-    if !compressor.wait().await?.success() {
-        bail!("zstd failed");
-    }
-    if !dump.wait().await?.success() {
-        bail!("nix store dump-path failed");
-    }
+    let compressed_file = temporary.reopen()?;
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut compressor = std::process::Command::new("zstd")
+            .args(["--quiet", "--stdout"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(compressed_file))
+            .spawn()
+            .context("failed to start zstd")?;
+        let mut input = compressor.stdin.take().context("missing zstd input")?;
+        let encoded = nix_archive::nar::encode_path(
+            &mut input,
+            &physical_path,
+            nix_archive::nar::CaseHack::native(),
+        );
+        drop(input);
+        let status = compressor.wait()?;
+        encoded.context("failed to encode NAR")?;
+        ensure!(status.success(), "zstd failed");
+        Ok(())
+    })
+    .await??;
     let compressed_size = temporary.as_file().metadata()?.len();
     let compressed = tokio::fs::File::open(temporary.path()).await?;
     let uploaded = Arc::new(AtomicU64::new(0));

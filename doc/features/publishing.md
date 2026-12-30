@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- Allow users to select Nix store paths and publish their runtime closures.
+- Allow users to select Nix store paths and publish their runtime closures from the normal local store or a relocated local store. Remote stores and custom physical store directories are out of scope.
 - Skip paths signed by configured upstream cache keys.
 - Reject uploads signed by configured upstream cache keys or carrying invalid signatures that claim those keys.
 - Compress NARs with Zstandard on the client and upload them with the metadata needed for Nix binary-cache compatibility.

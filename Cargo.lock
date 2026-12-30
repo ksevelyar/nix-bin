@@ -1004,6 +1004,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
+name = "nix-archive"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "033c9031c4b23ed3d19a97810eb4e89f81fc7fbdd0afba351c56f6684350265e"
+dependencies = [
+ "digest",
+ "libc",
+ "rustix",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "nix-bin"
 version = "0.1.0"
 dependencies = [
@@ -1014,6 +1027,7 @@ dependencies = [
  "criterion",
  "ed25519-dalek",
  "futures-util",
+ "nix-archive",
  "reqwest",
  "serde",
  "serde_json",
