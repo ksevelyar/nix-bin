@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use std::process::Command;
 
 pub const DEFAULT_UPSTREAM_KEY: &str =
     "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
@@ -98,13 +97,29 @@ pub enum SignatureStatus {
     Invalid,
 }
 
-#[doc = "# Errors\nReturns an error if `nix hash convert` fails or its output is not valid UTF-8."]
+#[doc = "# Errors\nReturns an error if the SHA-256 SRI hash is invalid."]
 pub fn convert_to_nix32(hash: &str) -> Result<String> {
-    let output = Command::new("nix")
-        .args(["hash", "convert", "--to", "nix32", hash])
-        .output()?;
-    ensure!(output.status.success(), "nix hash convert failed");
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    const ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
+
+    let encoded = hash
+        .strip_prefix("sha256-")
+        .context("unsupported hash format")?;
+    let digest: [u8; 32] = STANDARD
+        .decode(encoded)
+        .context("invalid SHA-256 encoding")?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid SHA-256 length"))?;
+
+    let mut result = String::with_capacity(52);
+    for group in (0..52).rev() {
+        let bit = group * 5;
+        let byte = bit / 8;
+        let shift = bit % 8;
+        let value =
+            u16::from(digest[byte]) | (u16::from(digest.get(byte + 1).copied().unwrap_or(0)) << 8);
+        result.push(char::from(ALPHABET[((value >> shift) & 31) as usize]));
+    }
+    Ok(result)
 }
 
 #[doc = "# Errors\nReturns an error if the NAR hash cannot be converted."]

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use nix_bin::signatures::{self, SignatureStatus, UpstreamKey};
 use serde::Deserialize;
@@ -9,14 +9,12 @@ use std::{
     fs,
     io::Write as _,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::Arc,
     task::{Context as TaskContext, Poll},
 };
 use tempfile::NamedTempFile;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf},
-    process::Command,
     sync::{Mutex, OwnedMutexGuard},
 };
 
@@ -172,7 +170,6 @@ impl Storage {
         file.flush().await?;
         drop(file);
         ensure!(received == upload.compressed_size, "archive size mismatch");
-        verify_nar(temporary.path(), &upload.info).await?;
         let file_hash =
             signatures::convert_to_nix32(&format!("sha256-{}", STANDARD.encode(hash.finalize())))?;
         let archive = format!("{file_hash}.nar.zst");
@@ -380,37 +377,4 @@ fn render_narinfo(upload: &Upload, nar_hash: &str, file_hash: &str) -> Result<St
         writeln!(metadata, "CA: {ca}")?;
     }
     Ok(metadata)
-}
-
-async fn verify_nar(path: &Path, info: &PathInfo) -> Result<()> {
-    let mut decoder = Command::new("zstd")
-        .args(["--quiet", "--decompress", "--stdout"])
-        .arg(path)
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut output = decoder.stdout.take().context("missing decompressed NAR")?;
-    let mut hash = Sha256::new();
-    let mut size = 0_u64;
-    let mut buffer = vec![0_u8; 65536];
-    loop {
-        let count = output.read(&mut buffer).await?;
-        if count == 0 {
-            break;
-        }
-        size = size
-            .checked_add(u64::try_from(count)?)
-            .context("NAR size overflow")?;
-        if size > info.nar_size {
-            bail!("NAR exceeds declared size");
-        }
-        hash.update(&buffer[..count]);
-    }
-    ensure!(decoder.wait().await?.success(), "invalid compressed NAR");
-    ensure!(size == info.nar_size, "NAR size mismatch");
-    ensure!(
-        format!("sha256-{}", STANDARD.encode(hash.finalize())) == info.nar_hash,
-        "NAR hash mismatch"
-    );
-    Ok(())
 }

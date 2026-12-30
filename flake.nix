@@ -16,22 +16,24 @@
     packages = nixpkgs.lib.genAttrs ["x86_64-linux" "aarch64-linux"] (system: let
       pkgs = nixpkgs.legacyPackages.${system};
       manifest = pkgs.lib.importTOML ./Cargo.toml;
-      buildBinary = name:
-        pkgs.rustPlatform.buildRustPackage {
-          pname = name;
-          version = manifest.package.version;
-          src = ./.;
-          cargoLock.lockFile = ./Cargo.lock;
-          cargoBuildFlags = ["--bin" name];
-          doCheck = false;
-          nativeBuildInputs = [pkgs.makeWrapper];
-          postInstall = ''
-            wrapProgram "$out/bin/${name}" --prefix PATH : ${pkgs.lib.makeBinPath [pkgs.zstd]}
-          '';
-        };
     in rec {
-      client = buildBinary "nix-bin";
-      server = buildBinary "nix-bin-server";
+      client = pkgs.rustPlatform.buildRustPackage {
+        pname = "nix-bin";
+        version = manifest.package.version;
+        src = ./.;
+        cargoLock.lockFile = ./Cargo.lock;
+        cargoBuildFlags = ["--bin" "nix-bin"];
+        doCheck = false;
+      };
+
+      server = pkgs.rustPlatform.buildRustPackage {
+        pname = "nix-bin-server";
+        version = manifest.package.version;
+        src = ./.;
+        cargoLock.lockFile = ./Cargo.lock;
+        cargoBuildFlags = ["--bin" "nix-bin-server"];
+        doCheck = false;
+      };
 
       default = pkgs.symlinkJoin {
         name = "nix-bin";

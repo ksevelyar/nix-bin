@@ -73,4 +73,4 @@
 
 - How should the client select paths, configure credentials and control compression concurrency?
 - How should the client behave when upstream signatures or server availability are uncertain?
-- How should publisher authorization and NAR contents be verified before an entry is made available?
+- How should publisher authorization be verified before an entry is made available?
