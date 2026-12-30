@@ -22,6 +22,8 @@
         version = manifest.package.version;
         src = ./.;
         cargoLock.lockFile = ./Cargo.lock;
+        nativeBuildInputs = [pkgs.pkg-config];
+        buildInputs = [pkgs.zstd];
         cargoBuildFlags = ["--bin" "nix-bin"];
         doCheck = false;
       };
@@ -31,6 +33,8 @@
         version = manifest.package.version;
         src = ./.;
         cargoLock.lockFile = ./Cargo.lock;
+        nativeBuildInputs = [pkgs.pkg-config];
+        buildInputs = [pkgs.zstd];
         cargoBuildFlags = ["--bin" "nix-bin-server"];
         doCheck = false;
       };

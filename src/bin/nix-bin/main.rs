@@ -9,12 +9,11 @@ use reqwest::multipart::{Form, Part};
 use serde_json::{Value, json};
 use std::io::{self, IsTerminal, Write, stdout};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
-use tokio_util::io::ReaderStream;
+use tokio_util::io::{ReaderStream, SyncIoBridge};
 
 #[derive(Parser)]
 struct Arguments {
@@ -123,26 +122,16 @@ async fn publish(
     metadata: Value,
 ) -> Result<u64> {
     let physical_path = store_root.join(path.trim_start_matches('/'));
-    let mut compressor = std::process::Command::new("zstd")
-        .args(["--quiet", "--stdout"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("failed to start zstd")?;
-    let mut input = compressor.stdin.take().context("missing zstd input")?;
-    let compressed = tokio::process::ChildStdout::from_std(
-        compressor.stdout.take().context("missing zstd output")?,
-    )?;
+    let (writer, compressed) = tokio::io::duplex(64 * 1024);
     let encoding = tokio::task::spawn_blocking(move || -> Result<()> {
-        let encoded = nix_archive::nar::encode_path(
-            &mut input,
+        let mut compressor = zstd::stream::write::Encoder::new(SyncIoBridge::new(writer), 0)?;
+        compressor.include_checksum(true)?;
+        nix_archive::nar::encode_path(
+            &mut compressor,
             &physical_path,
             nix_archive::nar::CaseHack::native(),
-        );
-        drop(input);
-        let status = compressor.wait()?;
-        encoded.context("failed to encode NAR")?;
-        ensure!(status.success(), "zstd failed");
+        )?;
+        compressor.finish()?;
         Ok(())
     });
     let uploaded = Arc::new(AtomicU64::new(0));
