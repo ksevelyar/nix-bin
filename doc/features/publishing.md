@@ -68,9 +68,3 @@
 2. Publish the path in an interactive terminal.
 3. Check that upload progress appears in the form `<store-name> <speed>/s`.
 4. Check that, after the upload succeeds, the progress line is replaced by a line in the form `<store-name> <compressed-size>`.
-
-## Open questions
-
-- How should the client select paths, configure credentials and control compression concurrency?
-- How should the client behave when upstream signatures or server availability are uncertain?
-- How should publisher authorization be verified before an entry is made available?

@@ -2,7 +2,7 @@
 name = "nix-bin"
 version = "0.1.0"
 edition = "2024"
-description = "A lightweight Nix binary cache for resource-constrained servers"
+description = "A lightweight Nix binary cache"
 license = "MIT"
 repository = "https://github.com/ksevelyar/nix-bin"
 readme = "readme.md"

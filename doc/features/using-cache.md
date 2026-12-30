@@ -32,7 +32,3 @@
 2. Publish the executable to the cache.
 3. Copy the executable from the cache into a separate empty Nix store that trusts only the cache's public key.
 4. Check that the copy succeeds and the executable runs and prints `The opossum screams from the bin...`.
-
-## Open questions
-
-- How should eviction handle a client that has received metadata but has not yet downloaded the NAR?

@@ -59,7 +59,3 @@
 3. Publish C while the download remains paused. Check that C succeeds, B is evicted, and A remains available.
 4. Resume the download and check that A's contents arrive intact.
 5. Check that actual occupied storage remains within 128 MiB throughout.
-
-## Open questions
-
-- What metrics and operational controls are needed to observe capacity and failures?
