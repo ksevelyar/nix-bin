@@ -11,6 +11,7 @@
 - Show upload progress and speed in an interactive terminal.
 - Report each successfully uploaded store name and its compressed archive size.
 - Keep memory use bounded without buffering whole NARs in memory.
+- Allow users to configure concurrent cache checks; default to 10.
 
 ## User Scenarios
 
@@ -68,3 +69,10 @@
 2. Publish the path in an interactive terminal.
 3. Check that upload progress appears in the form `<store-name> <speed>/s`.
 4. Check that, after the upload succeeds, the progress line is replaced by a line in the form `<store-name> <compressed-size>`.
+
+### 9. User configures the cache check pool
+
+1. Start a cache containing 6 paths from a 12-path closure. Arrange for cache metadata requests to remain open until 3 requests are in progress.
+2. Publish the closure with `--pool 3` and observe concurrent metadata requests.
+3. Check that the peak number of concurrent metadata requests is 3.
+4. Check that publishing succeeds and all 12 paths are available from the cache.

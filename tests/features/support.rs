@@ -146,7 +146,7 @@ impl Fixture {
     pub fn build_unsigned_opossum(&self) -> Result<String> {
         let project = Path::new(env!("CARGO_MANIFEST_DIR"));
         let expression = r#"
-            let pkgs = (builtins.getFlake (toString ./.)).inputs.nixpkgs.legacyPackages.${builtins.currentSystem};
+            let pkgs = (builtins.getFlake ("git+file://" + toString ./.)).inputs.nixpkgs.legacyPackages.${builtins.currentSystem};
             in pkgs.writeShellScriptBin "opossum-message" ''
               echo "The opossum screams from the bin..."
             ''

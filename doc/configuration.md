@@ -115,6 +115,14 @@ Publish the current system and its runtime closure:
 nix-bin --server https://cache.rusty-cluster.net /run/current-system
 ```
 
+Set the maximum number of concurrent cache checks with `--pool` to a positive integer:
+
+```console
+nix-bin --server https://cache.rusty-cluster.net --pool 3 /run/current-system
+```
+
+The default pool size is 10.
+
 ### GitHub Actions example
 
 ```yaml

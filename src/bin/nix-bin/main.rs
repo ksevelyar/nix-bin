@@ -1,19 +1,20 @@
-use anyhow::{Context, Result, bail, ensure};
-use bytes::Bytes;
+mod cache;
+mod store;
+
+use anyhow::{Context, Result};
+use cache::Cache;
 use clap::Parser;
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use nix_bin::signatures::{
-    DEFAULT_UPSTREAM_KEY, SignatureStatus, check_signatures, convert_to_nix32, parse_upstream_keys,
+    DEFAULT_UPSTREAM_KEY, SignatureStatus, check_signatures, parse_upstream_keys,
 };
-use reqwest::multipart::{Form, Part};
-use serde_json::{Value, json};
-use std::io::{self, IsTerminal, Write, stdout};
-use std::path::{Path, PathBuf};
+use serde_json::Value;
+use std::io::{IsTerminal, Write, stdout};
+use std::num::NonZeroUsize;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::process::Command;
-use tokio_util::io::{ReaderStream, SyncIoBridge};
 
 #[derive(Parser)]
 struct Arguments {
@@ -23,6 +24,8 @@ struct Arguments {
     token: String,
     #[arg(long, env = "NIX_BIN_SKIP_SIGNED_BY", value_delimiter = ',', default_value = DEFAULT_UPSTREAM_KEY)]
     skip_signed_by: Vec<String>,
+    #[arg(long, default_value = "10")]
+    pool: NonZeroUsize,
     path: String,
 }
 
@@ -32,51 +35,44 @@ async fn main() -> Result<()> {
         server,
         token,
         skip_signed_by,
+        pool,
         path,
     } = Arguments::parse();
     let upstream_keys = parse_upstream_keys(&skip_signed_by)?;
-    let output = Command::new("nix")
-        .args([
-            "path-info",
-            "--recursive",
-            "--json",
-            "--json-format",
-            "1",
-            "--sigs",
-            &path,
-        ])
-        .output()
-        .await
-        .context("failed to query Nix store")?;
-    if !output.status.success() {
-        bail!(
-            "nix path-info failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    let paths: std::collections::BTreeMap<String, Value> = serde_json::from_slice(&output.stdout)?;
-    let store_root = resolve_store_root().await?;
-    let client = reqwest::Client::new();
-    for (store_path, metadata) in paths {
-        let nar_hash = metadata["narHash"].as_str().context("missing NAR hash")?;
-        let nar_size = metadata["narSize"].as_u64().context("missing NAR size")?;
-        let references: Vec<String> = serde_json::from_value(metadata["references"].clone())?;
-        let signatures: Vec<String> = serde_json::from_value(metadata["signatures"].clone())?;
-        if check_signatures(
-            &upstream_keys,
-            &store_path,
-            nar_hash,
-            nar_size,
-            &references,
-            &signatures,
-        )? == SignatureStatus::Valid
-        {
-            continue;
-        }
-        if is_cached(&client, &server, &store_path, &metadata).await? {
-            continue;
-        }
-        let compressed_size = publish(&client, &server, &token, &store_path, &store_root, metadata)
+    let paths = store::query_closure(&path).await?;
+    let store_root = store::resolve_store_root().await?;
+    let cache = Cache::create(server, token);
+    let missing: Vec<_> = stream::iter(paths)
+        .map(|(store_path, metadata)| {
+            let cache = &cache;
+            let upstream_keys = &upstream_keys;
+            async move {
+                let nar_hash = metadata["narHash"].as_str().context("missing NAR hash")?;
+                let nar_size = metadata["narSize"].as_u64().context("missing NAR size")?;
+                let references: Vec<String> =
+                    serde_json::from_value(metadata["references"].clone())?;
+                let signatures: Vec<String> =
+                    serde_json::from_value(metadata["signatures"].clone())?;
+                if check_signatures(
+                    upstream_keys,
+                    &store_path,
+                    nar_hash,
+                    nar_size,
+                    &references,
+                    &signatures,
+                )? == SignatureStatus::Valid
+                    || cache.check(&store_path, &metadata).await?
+                {
+                    return Ok(None);
+                }
+                Ok::<_, anyhow::Error>(Some((store_path, metadata)))
+            }
+        })
+        .buffer_unordered(pool.get())
+        .try_collect()
+        .await?;
+    for (store_path, metadata) in missing.into_iter().flatten() {
+        let compressed_size = publish(&cache, &store_path, &store_root, metadata)
             .await
             .with_context(|| format!("failed to publish {store_path}"))?;
         let name = store_path
@@ -87,89 +83,20 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn resolve_store_root() -> Result<PathBuf> {
-    let output = Command::new("nix")
-        .args(["store", "info", "--json"])
-        .output()
-        .await
-        .context("failed to query Nix store")?;
-    ensure!(
-        output.status.success(),
-        "nix store info failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let info: Value = serde_json::from_slice(&output.stdout)?;
-    let url = info["url"].as_str().context("missing Nix store URL")?;
-    if url == "daemon" {
-        return Ok(PathBuf::from("/"));
-    }
-    let store = reqwest::Url::parse(url)?;
-    ensure!(store.scheme() == "local", "unsupported Nix store: {url}");
-    let mut root = PathBuf::from("/");
-    for (name, value) in store.query_pairs() {
-        ensure!(name == "root", "unsupported Nix store setting: {name}");
-        root = PathBuf::from(value.as_ref());
-    }
-    Ok(root)
-}
-
-async fn publish(
-    client: &reqwest::Client,
-    server: &str,
-    token: &str,
-    path: &str,
-    store_root: &Path,
-    metadata: Value,
-) -> Result<u64> {
-    let physical_path = store_root.join(path.trim_start_matches('/'));
-    let (writer, compressed) = tokio::io::duplex(64 * 1024);
-    let encoding = tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut compressor = zstd::stream::write::Encoder::new(SyncIoBridge::new(writer), 0)?;
-        compressor.include_checksum(true)?;
-        nix_archive::nar::encode_path(
-            &mut compressor,
-            &physical_path,
-            nix_archive::nar::CaseHack::native(),
-        )?;
-        compressor.finish()?;
-        Ok(())
-    });
+async fn publish(cache: &Cache, path: &str, store_root: &Path, metadata: Value) -> Result<u64> {
+    let compressed = store::encode_path(store_root, path);
     let uploaded = Arc::new(AtomicU64::new(0));
-    let progress = Arc::clone(&uploaded);
-    let stream = ReaderStream::new(compressed)
-        .inspect(move |chunk| {
-            if let Ok(chunk) = chunk {
-                progress.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-            }
-        })
-        .chain(stream::once(async move {
-            encoding
-                .await
-                .map_err(io::Error::other)?
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            Ok(Bytes::new())
-        }));
-    let form = Form::new()
-        .text(
-            "metadata",
-            json!({"storePath": path, "info": metadata}).to_string(),
-        )
-        .part("nar", Part::stream(reqwest::Body::wrap_stream(stream)));
-    let request = client
-        .post(format!("{}/upload", server.trim_end_matches('/')))
-        .bearer_auth(token)
-        .multipart(form)
-        .send();
+    let request = cache.upload(path, metadata, compressed, Arc::clone(&uploaded));
     tokio::pin!(request);
-    let response = if stdout().is_terminal() {
+    if stdout().is_terminal() {
         let started = Instant::now();
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         let name = path
             .strip_prefix("/nix/store/")
             .context("invalid store path")?;
-        let response = loop {
+        let result = loop {
             tokio::select! {
-                response = &mut request => break response,
+                result = &mut request => break result,
                 _ = interval.tick() => {
                     let speed = uploaded.load(Ordering::Relaxed) as f64
                         / started.elapsed().as_secs_f64().max(0.001);
@@ -180,15 +107,10 @@ async fn publish(
         };
         write!(stdout(), "\r\x1b[2K")?;
         stdout().flush()?;
-        response?
+        result
     } else {
-        request.await?
-    };
-    if !response.status().is_success() {
-        let status = response.status();
-        bail!("upload failed ({status}): {}", response.text().await?);
+        request.await
     }
-    Ok(uploaded.load(Ordering::Relaxed))
 }
 
 fn format_size(bytes: f64) -> String {
@@ -201,65 +123,4 @@ fn format_size(bytes: f64) -> String {
     } else {
         format!("{bytes:.0} B")
     }
-}
-
-async fn is_cached(
-    client: &reqwest::Client,
-    server: &str,
-    path: &str,
-    metadata: &Value,
-) -> Result<bool> {
-    let name = path
-        .strip_prefix("/nix/store/")
-        .context("invalid store path")?;
-    let hash = name.split_once('-').context("invalid store path")?.0;
-    let server = server.trim_end_matches('/');
-    let response = client
-        .get(format!("{server}/{hash}.narinfo"))
-        .send()
-        .await?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(false);
-    }
-    let mut response = response.error_for_status()?;
-    let mut contents = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        ensure!(
-            contents.len() + chunk.len() <= 4 * 1024 * 1024,
-            "cache metadata is too large"
-        );
-        contents.extend_from_slice(&chunk);
-    }
-    let contents = String::from_utf8(contents)?;
-    let field = |key: &str| contents.lines().find_map(|line| line.strip_prefix(key));
-    let nar_hash = metadata["narHash"].as_str().context("missing NAR hash")?;
-    let nar_hash = format!("sha256:{}", convert_to_nix32(nar_hash)?);
-    let nar_size = metadata["narSize"]
-        .as_u64()
-        .context("missing NAR size")?
-        .to_string();
-    let references = metadata["references"]
-        .as_array()
-        .context("missing references")?
-        .iter()
-        .map(|reference| {
-            reference
-                .as_str()
-                .and_then(|path| path.strip_prefix("/nix/store/"))
-                .context("invalid reference")
-        })
-        .collect::<Result<Vec<_>>>()?
-        .join(" ");
-    if field("StorePath: ") != Some(path)
-        || field("NarHash: ") != Some(nar_hash.as_str())
-        || field("NarSize: ") != Some(nar_size.as_str())
-        || field("References: ").unwrap_or("") != references
-    {
-        bail!("cache contains conflicting metadata for {path}");
-    }
-    let archive = field("URL: ").context("missing archive URL")?;
-    if !archive.starts_with("nar/") || archive.contains("..") {
-        bail!("invalid archive URL");
-    }
-    Ok(true)
 }
