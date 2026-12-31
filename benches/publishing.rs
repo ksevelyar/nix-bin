@@ -29,6 +29,7 @@ struct Fixture {
     cached_roots: Vec<String>,
     paths: BTreeSet<String>,
     signing_key: String,
+    public_key: String,
 }
 
 impl Fixture {
@@ -41,6 +42,11 @@ impl Fixture {
             "--key-name",
             "benchmark-cache",
         ]))?;
+        let signing_key_path = directory.path().join("signing-key");
+        fs::write(&signing_key_path, &signing_key)?;
+        let public_key = run(Command::new("nix")
+            .args(["key", "convert-secret-to-public"])
+            .stdin(Stdio::from(fs::File::open(&signing_key_path)?)))?;
         let mut paths = BTreeSet::new();
         let mut roots = Vec::new();
         let mut cached_roots = Vec::new();
@@ -58,10 +64,11 @@ impl Fixture {
             cached_roots,
             paths,
             signing_key,
+            public_key,
         })
     }
 
-    fn verify(&self, server: &Server, outputs: &[Output]) -> Result<()> {
+    fn verify(&self, server: &Server, outputs: &[Output], uploaded_paths: usize) -> Result<()> {
         for output in outputs {
             ensure!(
                 output.status.success(),
@@ -69,10 +76,8 @@ impl Fixture {
                 String::from_utf8_lossy(&output.stderr)
             );
             ensure!(
-                String::from_utf8_lossy(&output.stdout).lines().count()
-                    == PATH_COUNT - CACHED_PATH_COUNT,
-                "client must upload {} paths",
-                PATH_COUNT - CACHED_PATH_COUNT
+                String::from_utf8_lossy(&output.stdout).lines().count() == uploaded_paths,
+                "client must upload {uploaded_paths} paths"
             );
         }
         for path in &self.paths {
@@ -411,8 +416,101 @@ fn benchmark_publishing(criterion: &mut Criterion) {
                     let outputs = publish_closures(&fixture, &proxy.url, &fixture.roots);
                     elapsed += started.elapsed();
                     fixture
-                        .verify(&server, &outputs)
+                        .verify(&server, &outputs, PATH_COUNT - CACHED_PATH_COUNT)
                         .expect("invalid benchmark upload");
+                }
+                elapsed
+            });
+        },
+    );
+}
+
+fn benchmark_downloading(criterion: &mut Criterion) {
+    let fixture = Fixture::create().expect("failed to create downloading fixture");
+    let server = Server::start(&fixture).expect("failed to start benchmark server");
+    let outputs = publish_closures(&fixture, &server.url, &fixture.roots);
+    fixture
+        .verify(&server, &outputs, PATH_COUNT)
+        .expect("invalid benchmark upload");
+    let proxy = LatencyProxy::start(&server).expect("failed to start latency proxy");
+    criterion.bench_function(
+        "download_2_parallel_closures_100_paths_100_kib_single_cpu_server_25ms",
+        |bencher| {
+            bencher.iter_custom(|iterations| {
+                let mut elapsed = Duration::ZERO;
+                for _ in 0..iterations {
+                    let destinations = tempfile::tempdir_in(fixture.directory.path())
+                        .expect("failed to create destination stores");
+                    let stores: Vec<_> = (0..fixture.roots.len())
+                        .map(|index| {
+                            format!(
+                                "local?root={}",
+                                destinations.path().join(index.to_string()).display()
+                            )
+                        })
+                        .collect();
+                    let started = Instant::now();
+                    let clients: Vec<_> = fixture
+                        .roots
+                        .iter()
+                        .zip(&stores)
+                        .enumerate()
+                        .map(|(index, (root, store))| {
+                            Command::new("nix")
+                                .args([
+                                    "copy",
+                                    "--quiet",
+                                    "--from",
+                                    &proxy.url,
+                                    "--to",
+                                    store,
+                                    "--option",
+                                    "trusted-public-keys",
+                                    &fixture.public_key,
+                                    root,
+                                ])
+                                .env(
+                                    "XDG_CACHE_HOME",
+                                    destinations.path().join(format!("cache-{index}")),
+                                )
+                                .stdout(Stdio::piped())
+                                .stderr(Stdio::piped())
+                                .spawn()
+                                .expect("failed to start download client")
+                        })
+                        .collect();
+                    let outputs: Vec<_> = clients
+                        .into_iter()
+                        .map(|client| {
+                            client
+                                .wait_with_output()
+                                .expect("failed to wait for download client")
+                        })
+                        .collect();
+                    elapsed += started.elapsed();
+                    for output in outputs {
+                        assert!(
+                            output.status.success(),
+                            "download failed: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                    }
+                    let mut downloaded = BTreeSet::new();
+                    for (root, store) in fixture.roots.iter().zip(&stores) {
+                        let closure = run(Command::new("nix-store").args([
+                            "--store",
+                            store,
+                            "--query",
+                            "--requisites",
+                            root,
+                        ]))
+                        .expect("failed to query downloaded closure");
+                        downloaded.extend(closure.lines().map(str::to_owned));
+                    }
+                    assert_eq!(
+                        downloaded, fixture.paths,
+                        "downloaded closures differ from fixture"
+                    );
                 }
                 elapsed
             });
@@ -423,6 +521,6 @@ fn benchmark_publishing(criterion: &mut Criterion) {
 criterion_group! {
     name = benches;
     config = Criterion::default().sample_size(10).measurement_time(Duration::from_secs(10));
-    targets = benchmark_publishing
+    targets = benchmark_publishing, benchmark_downloading
 }
 criterion_main!(benches);
