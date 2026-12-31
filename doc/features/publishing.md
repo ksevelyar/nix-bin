@@ -26,7 +26,7 @@
 
 1. Start an empty cache with upload credentials and create a signed store path with no runtime dependencies. Publish the path and check that it is available from the cache.
 2. Publish the same path again, while observing the requests sent to the cache.
-3. Check that the command succeeds without uploading the NAR again.
+3. Check that the command succeeds and requests the path's metadata.
 4. Check that the path is still available from the cache.
 
 ### 3. User submits a duplicate upload

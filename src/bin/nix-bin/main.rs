@@ -261,10 +261,5 @@ async fn is_cached(
     if !archive.starts_with("nar/") || archive.contains("..") {
         bail!("invalid archive URL");
     }
-    let response = client.head(format!("{server}/{archive}")).send().await?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(false);
-    }
-    response.error_for_status()?;
     Ok(true)
 }

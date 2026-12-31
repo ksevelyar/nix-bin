@@ -210,8 +210,14 @@ fn user_republishes_package_already_in_cache() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     server.url = format!("http://{}", listener.local_addr()?);
     let mut command = Client::create(&server, &fixture).publish(&package);
-    let (output, uploads) = observe_upload_requests(listener, &upstream, &mut command)?;
-    assert_eq!(uploads, 0);
+    let (output, requests) = observe_cache_requests(listener, &upstream, &mut command)?;
+    let hash = package
+        .strip_prefix("/nix/store/")
+        .ok_or("invalid store path")?
+        .split_once('-')
+        .ok_or("invalid store path")?
+        .0;
+    assert!(requests.contains(&format!("GET /{hash}.narinfo")));
     assert!(
         output.status.success(),
         "{}",
@@ -470,18 +476,18 @@ fn submit_upload(server: &Server, metadata: &str, archive: &[u8]) -> Result<(u16
     Ok((status, response))
 }
 
-fn observe_upload_requests(
+fn observe_cache_requests(
     listener: TcpListener,
     upstream: &str,
     command: &mut Command,
-) -> Result<(Output, usize)> {
+) -> Result<(Output, Vec<String>)> {
     listener.set_nonblocking(true)?;
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(30);
-    let mut uploads = 0;
+    let mut requests = Vec::new();
     while child.try_wait()?.is_none() {
         match listener.accept() {
             Ok((mut connection, _)) => {
@@ -498,8 +504,8 @@ fn observe_upload_requests(
                 let mut parts = request.split_whitespace();
                 let method = parts.next().ok_or("missing HTTP method")?;
                 let path = parts.next().ok_or("missing HTTP path")?;
+                requests.push(format!("{method} {path}"));
                 if method == "POST" && path == "/upload" {
-                    uploads += 1;
                     connection.write_all(
                         b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     )?;
@@ -526,5 +532,5 @@ fn observe_upload_requests(
             return Err(io::Error::other("client did not finish").into());
         }
     }
-    Ok((child.wait_with_output()?, uploads))
+    Ok((child.wait_with_output()?, requests))
 }

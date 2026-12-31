@@ -1,4 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
+use axum::{
+    Router,
+    body::Body,
+    extract::{DefaultBodyLimit, Request, State},
+    http::{StatusCode, header},
+    response::Response,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::collections::BTreeSet;
@@ -10,13 +17,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
-const PATH_COUNT: usize = 42;
+const PATH_COUNT: usize = 100;
+const CACHED_PATH_COUNT: usize = PATH_COUNT / 2;
+const REQUEST_DELAY: Duration = Duration::from_millis(25);
 const TOKEN: &str = "benchmark-upload-token";
 
 struct Fixture {
     directory: TempDir,
     store: String,
     roots: Vec<String>,
+    cached_roots: Vec<String>,
     paths: BTreeSet<String>,
     signing_key: String,
 }
@@ -33,16 +43,19 @@ impl Fixture {
         ]))?;
         let mut paths = BTreeSet::new();
         let mut roots = Vec::new();
+        let mut cached_roots = Vec::new();
         for client in 0..2 {
-            let (root, closure) = create_closure(directory.path(), &store, client)?;
+            let (root, cached_root, closure) = create_closure(directory.path(), &store, client)?;
             ensure!(paths.is_disjoint(&closure), "fixture closures overlap");
             paths.extend(closure);
             roots.push(root);
+            cached_roots.push(cached_root);
         }
         Ok(Self {
             directory,
             store,
             roots,
+            cached_roots,
             paths,
             signing_key,
         })
@@ -54,6 +67,12 @@ impl Fixture {
                 output.status.success(),
                 "client failed: {}",
                 String::from_utf8_lossy(&output.stderr)
+            );
+            ensure!(
+                String::from_utf8_lossy(&output.stdout).lines().count()
+                    == PATH_COUNT - CACHED_PATH_COUNT,
+                "client must upload {} paths",
+                PATH_COUNT - CACHED_PATH_COUNT
             );
         }
         for path in &self.paths {
@@ -100,7 +119,7 @@ fn create_closure(
     directory: &Path,
     store: &str,
     client: usize,
-) -> Result<(String, BTreeSet<String>)> {
+) -> Result<(String, String, BTreeSet<String>)> {
     let mut paths = BTreeSet::new();
     for index in 0..PATH_COUNT {
         let file = directory.join(format!("payload-{client}-{index}"));
@@ -112,6 +131,24 @@ fn create_closure(
             ensure!(paths.insert(path), "duplicate fixture path");
         }
     }
+    let cached_references = paths
+        .iter()
+        .take(CACHED_PATH_COUNT)
+        .map(|path| format!("(builtins.storePath \"{path}\")"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cached_expression = format!(
+        "builtins.toFile \"benchmark-cached-root-{client}\" (builtins.concatStringsSep \"\\n\" [{cached_references}])"
+    );
+    let cached_root = run(Command::new("nix").args([
+        "eval",
+        "--store",
+        store,
+        "--impure",
+        "--raw",
+        "--expr",
+        &cached_expression,
+    ]))?;
     let references = paths
         .iter()
         .map(|path| format!("(builtins.storePath \"{path}\")"))
@@ -138,7 +175,22 @@ fn create_closure(
         closure.lines().map(str::to_owned).collect::<BTreeSet<_>>() == paths,
         "fixture closure does not contain exactly {PATH_COUNT} expected paths"
     );
-    Ok((root, paths))
+    let cached_closure = run(Command::new("nix-store").args([
+        "--store",
+        store,
+        "--query",
+        "--requisites",
+        &cached_root,
+    ]))?;
+    ensure!(
+        cached_closure
+            .lines()
+            .filter(|path| paths.contains(*path))
+            .count()
+            == CACHED_PATH_COUNT,
+        "fixture must cache exactly {CACHED_PATH_COUNT} paths"
+    );
+    Ok((root, cached_root, paths))
 }
 
 fn create_payload(index: usize) -> String {
@@ -221,6 +273,84 @@ impl Drop for Server {
     }
 }
 
+struct LatencyProxy {
+    url: String,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl LatencyProxy {
+    fn start(server: &Server) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let state = (server.url.clone(), reqwest::Client::new());
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let thread = thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("failed to create proxy runtime");
+            runtime.block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener)
+                    .expect("failed to start proxy listener");
+                let app = Router::new()
+                    .fallback(forward_request)
+                    .layer(DefaultBodyLimit::disable())
+                    .with_state(state);
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async {
+                        let _ = stopped.await;
+                    })
+                    .await
+                    .expect("proxy failed");
+            });
+        });
+        Ok(Self {
+            url,
+            shutdown: Some(shutdown),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for LatencyProxy {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            thread.join().expect("proxy thread failed");
+        }
+    }
+}
+
+async fn forward_request(
+    State((server, client)): State<(String, reqwest::Client)>,
+    request: Request,
+) -> std::result::Result<Response, StatusCode> {
+    let (mut parts, body) = request.into_parts();
+    parts.headers.remove(header::HOST);
+    parts.headers.remove(header::CONNECTION);
+    parts.headers.remove(header::TRANSFER_ENCODING);
+    tokio::time::sleep(REQUEST_DELAY).await;
+    let response = client
+        .request(parts.method, format!("{server}{}", parts.uri))
+        .headers(parts.headers)
+        .body(reqwest::Body::wrap_stream(body.into_data_stream()))
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let mut builder = Response::builder().status(response.status());
+    let headers = builder.headers_mut().ok_or(StatusCode::BAD_GATEWAY)?;
+    *headers = response.headers().clone();
+    headers.remove(header::CONNECTION);
+    headers.remove(header::TRANSFER_ENCODING);
+    builder
+        .body(Body::from_stream(response.bytes_stream()))
+        .map_err(|_| StatusCode::BAD_GATEWAY)
+}
+
 fn run(command: &mut Command) -> Result<String> {
     let output = command
         .output()
@@ -233,38 +363,52 @@ fn run(command: &mut Command) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
+fn publish_closures(fixture: &Fixture, server: &str, roots: &[String]) -> Vec<Output> {
+    let clients: Vec<_> = roots
+        .iter()
+        .map(|root| {
+            Command::new(env!("CARGO_BIN_EXE_nix-bin"))
+                .args(["--server", server, "--token", TOKEN, root])
+                .env("NIX_REMOTE", &fixture.store)
+                .env("NIX_BIN_SKIP_SIGNED_BY", "")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("failed to start client")
+        })
+        .collect();
+    clients
+        .into_iter()
+        .map(|client| {
+            client
+                .wait_with_output()
+                .expect("failed to wait for client")
+        })
+        .collect()
+}
+
 fn benchmark_publishing(criterion: &mut Criterion) {
     let fixture = Fixture::create().expect("failed to create publishing fixture");
     criterion.bench_function(
-        "publish_2_parallel_closures_42_paths_100_kib_single_cpu_server",
+        "publish_2_parallel_closures_100_paths_half_cached_100_kib_single_cpu_server_25ms",
         |bencher| {
             bencher.iter_custom(|iterations| {
                 let mut elapsed = Duration::ZERO;
                 for _ in 0..iterations {
                     let server = Server::start(&fixture).expect("failed to start benchmark server");
+                    let cached_outputs =
+                        publish_closures(&fixture, &server.url, &fixture.cached_roots);
+                    for output in cached_outputs {
+                        assert!(
+                            output.status.success(),
+                            "failed to populate cache: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                    }
+                    let proxy =
+                        LatencyProxy::start(&server).expect("failed to start latency proxy");
                     let started = Instant::now();
-                    let clients: Vec<_> = fixture
-                        .roots
-                        .iter()
-                        .map(|root| {
-                            Command::new(env!("CARGO_BIN_EXE_nix-bin"))
-                                .args(["--server", &server.url, "--token", TOKEN, root])
-                                .env("NIX_REMOTE", &fixture.store)
-                                .env("NIX_BIN_SKIP_SIGNED_BY", "")
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::piped())
-                                .spawn()
-                                .expect("failed to start client")
-                        })
-                        .collect();
-                    let outputs: Vec<_> = clients
-                        .into_iter()
-                        .map(|client| {
-                            client
-                                .wait_with_output()
-                                .expect("failed to wait for client")
-                        })
-                        .collect();
+                    let outputs = publish_closures(&fixture, &proxy.url, &fixture.roots);
                     elapsed += started.elapsed();
                     fixture
                         .verify(&server, &outputs)
