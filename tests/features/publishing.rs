@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File, FileTimes};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::{
     Arc,
@@ -338,100 +339,131 @@ fn user_submits_upload_with_invalid_upstream_signature() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn user_watches_upload_in_interactive_terminal() -> Result<()> {
+#[tokio::test]
+async fn user_watches_uploads_in_interactive_terminal() -> Result<()> {
     let fixture = Fixture::create()?;
     let files = tempfile::tempdir()?;
-    let file = files.path().join("package");
-    fs::write(&file, "interactive package")?;
-    let package = fixture.add_file(&file)?;
+    let paths = create_closure(&fixture, files.path(), 3)?;
+    let root = paths.last().ok_or("missing closure root")?;
     let server = Server::start(&[], None)?;
-    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let observer = CacheObserver::create(server.url.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let proxy_url = format!("http://{}", listener.local_addr()?);
-    let upstream = server
-        .url
-        .strip_prefix("http://")
-        .ok_or("invalid URL")?
-        .to_owned();
-    let proxy = thread::spawn(move || -> io::Result<()> {
-        for _ in 0..2 {
-            let (mut connection, _) = listener.accept()?;
-            let mut reader = BufReader::new(connection.try_clone()?);
-            let mut request = String::new();
-            reader.read_line(&mut request)?;
-            let mut headers = String::new();
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line)?;
-                if line == "\r\n" {
-                    break;
-                }
-                if !line.to_ascii_lowercase().starts_with("connection:") {
-                    headers.push_str(&line);
-                }
-            }
-            if request.starts_with("POST ") {
-                thread::sleep(Duration::from_millis(400));
-            }
-            let mut target = TcpStream::connect(&upstream)?;
-            write!(target, "{request}{headers}Connection: close\r\n\r\n")?;
-            if request.starts_with("POST ") {
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line)?;
-                    target.write_all(line.as_bytes())?;
-                    let size = u64::from_str_radix(line.trim(), 16).map_err(io::Error::other)?;
-                    io::copy(&mut (&mut reader).take(size + 2), &mut target)?;
-                    if size == 0 {
-                        break;
-                    }
-                }
-            }
-            io::copy(&mut target, &mut connection)?;
-        }
-        Ok(())
-    });
+    let app = Router::new()
+        .fallback(observe_pool_request)
+        .layer(DefaultBodyLimit::disable())
+        .with_state(observer.clone());
+    let proxy = tokio::spawn(async move { axum::serve(listener, app).await });
     let command = format!(
-        "'{}' --server '{}' --token '{}' '{}'",
+        "'{}' --server '{}' --token '{}' --pool 3 '{}'",
         env!("CARGO_BIN_EXE_nix-bin"),
         proxy_url,
         UPLOAD_TOKEN,
-        package
+        root
     );
-    let output = Command::new("script")
+    let output = tokio::process::Command::new("script")
         .args(["--quiet", "--return", "--command", &command, "/dev/null"])
+        .stdin(Stdio::null())
         .env("NIX_REMOTE", &fixture.publisher_store)
         .env("NIX_BIN_SKIP_SIGNED_BY", "")
-        .output()?;
-    proxy.join().map_err(|_| "proxy panicked")??;
+        .output()
+        .await?;
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stdout)
     );
+    assert_eq!(observer.uploads.peak.load(Ordering::SeqCst), 3);
+    proxy.abort();
     let output = String::from_utf8(output.stdout)?;
-    let name = package
-        .strip_prefix("/nix/store/")
-        .ok_or("invalid store path")?;
-    assert!(output.matches(&format!("\r\u{1b}[2K{name} ")).count() >= 3);
+    let speeds: Vec<_> = output
+        .split("\r\u{1b}[2KUploading ")
+        .skip(1)
+        .filter_map(|progress| progress.split_whitespace().next())
+        .filter_map(|speed| speed.parse::<f64>().ok())
+        .collect();
+    assert!(speeds.len() >= 2);
+    assert!(speeds.iter().any(|speed| *speed > 0.0));
     assert!(output.contains("/s"));
-    let hash = name.split_once('-').ok_or("invalid store path")?.0;
-    let metadata = fs::read_to_string(server.get_storage_path().join(format!("{hash}.narinfo")))?;
-    let compressed_size = metadata
-        .lines()
-        .find_map(|line| line.strip_prefix("FileSize: "))
-        .ok_or("missing compressed size")?;
-    assert!(output.contains(&format!("\r\u{1b}[2K{name} {compressed_size} B")));
+    for path in paths {
+        let name = path
+            .strip_prefix("/nix/store/")
+            .ok_or("invalid store path")?;
+        let hash = name.split_once('-').ok_or("invalid store path")?.0;
+        let metadata =
+            fs::read_to_string(server.get_storage_path().join(format!("{hash}.narinfo")))?;
+        let compressed_size = metadata
+            .lines()
+            .find_map(|line| line.strip_prefix("FileSize: "))
+            .ok_or("missing compressed size")?;
+        assert!(output.contains(&format!("{name} {compressed_size} B")));
+    }
+    assert!(output.ends_with("\r\u{1b}[2K"));
     Ok(())
 }
 
 #[tokio::test]
-async fn user_configures_cache_check_pool() -> Result<()> {
+async fn user_configures_pool() -> Result<()> {
     let fixture = Fixture::create()?;
     let files = tempfile::tempdir()?;
+    let paths = create_closure(&fixture, files.path(), 12)?;
+    let root = paths.last().ok_or("missing closure root")?;
+    let mut server = Server::start(&[], None)?;
+    for path in paths.iter().take(6) {
+        run(&mut Client::create(&server, &fixture).publish(path))?;
+    }
+    let upstream = server.url.clone();
+    let observer = CacheObserver::create(upstream.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    server.url = format!("http://{}", listener.local_addr()?);
+    let app = Router::new()
+        .fallback(observe_pool_request)
+        .layer(DefaultBodyLimit::disable())
+        .with_state(observer.clone());
+    let proxy = tokio::spawn(async move { axum::serve(listener, app).await });
+    let mut command = Client::create(&server, &fixture).publish(root);
+    command.args(["--pool", "3"]);
+    let output = tokio::process::Command::from(command).output().await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(observer.checks.peak.load(Ordering::SeqCst), 3);
+    assert_eq!(observer.uploads.peak.load(Ordering::SeqCst), 3);
+    proxy.abort();
+    run(Command::new("nix").args([
+        "copy",
+        "--from",
+        &upstream,
+        "--to",
+        &fixture.consumer_store,
+        "--option",
+        "trusted-public-keys",
+        &server.public_key,
+        "--option",
+        "substituters",
+        "",
+        root,
+    ]))?;
+    let closure = run(Command::new("nix-store").args([
+        "--store",
+        &fixture.consumer_store,
+        "--query",
+        "--requisites",
+        root,
+    ]))?;
+    assert_eq!(
+        closure.lines().collect::<BTreeSet<_>>(),
+        paths.iter().map(String::as_str).collect()
+    );
+    Ok(())
+}
+
+fn create_closure(fixture: &Fixture, directory: &Path, count: usize) -> Result<Vec<String>> {
     let mut paths = Vec::new();
-    for index in 0..11 {
-        let file = files.path().join(format!("package-{index}"));
+    for index in 0..count - 1 {
+        let file = directory.join(format!("package-{index}"));
         fs::write(&file, format!("package {index}"))?;
         paths.push(fixture.add_file(&file)?);
     }
@@ -451,91 +483,67 @@ async fn user_configures_cache_check_pool() -> Result<()> {
             "builtins.toFile \"pool-test-root\" (builtins.concatStringsSep \"\\n\" [{references}])"
         ),
     ]))?;
-    paths.push(root.clone());
-    let mut server = Server::start(&[], None)?;
-    for path in paths.iter().take(6) {
-        run(&mut Client::create(&server, &fixture).publish(path))?;
+    paths.push(root);
+    Ok(paths)
+}
+
+struct RequestTracker {
+    started: AtomicUsize,
+    active: AtomicUsize,
+    peak: AtomicUsize,
+    barrier: tokio::sync::Barrier,
+    delay: Duration,
+}
+
+impl RequestTracker {
+    fn create(delay: Duration) -> Self {
+        Self {
+            started: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            barrier: tokio::sync::Barrier::new(3),
+            delay,
+        }
     }
-    let upstream = server.url.clone();
-    let observer = CacheCheckObserver {
-        upstream: upstream.clone(),
-        client: reqwest::Client::new(),
-        started: Arc::new(AtomicUsize::new(0)),
-        active: Arc::new(AtomicUsize::new(0)),
-        peak: Arc::new(AtomicUsize::new(0)),
-        barrier: Arc::new(tokio::sync::Barrier::new(3)),
-    };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    server.url = format!("http://{}", listener.local_addr()?);
-    let app = Router::new()
-        .fallback(observe_pool_request)
-        .layer(DefaultBodyLimit::disable())
-        .with_state(observer.clone());
-    let proxy = tokio::spawn(async move { axum::serve(listener, app).await });
-    let mut command = Client::create(&server, &fixture).publish(&root);
-    command.args(["--pool", "3"]);
-    let output = tokio::process::Command::from(command).output().await?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(observer.peak.load(Ordering::SeqCst), 3);
-    proxy.abort();
-    run(Command::new("nix").args([
-        "copy",
-        "--from",
-        &upstream,
-        "--to",
-        &fixture.consumer_store,
-        "--option",
-        "trusted-public-keys",
-        &server.public_key,
-        "--option",
-        "substituters",
-        "",
-        &root,
-    ]))?;
-    let closure = run(Command::new("nix-store").args([
-        "--store",
-        &fixture.consumer_store,
-        "--query",
-        "--requisites",
-        &root,
-    ]))?;
-    assert_eq!(
-        closure.lines().collect::<BTreeSet<_>>(),
-        paths.iter().map(String::as_str).collect()
-    );
-    Ok(())
 }
 
 #[derive(Clone)]
-struct CacheCheckObserver {
+struct CacheObserver {
     upstream: String,
     client: reqwest::Client,
-    started: Arc<AtomicUsize>,
-    active: Arc<AtomicUsize>,
-    peak: Arc<AtomicUsize>,
-    barrier: Arc<tokio::sync::Barrier>,
+    checks: Arc<RequestTracker>,
+    uploads: Arc<RequestTracker>,
+}
+
+impl CacheObserver {
+    fn create(upstream: String) -> Self {
+        Self {
+            upstream,
+            client: reqwest::Client::new(),
+            checks: Arc::new(RequestTracker::create(Duration::from_millis(50))),
+            uploads: Arc::new(RequestTracker::create(Duration::from_millis(600))),
+        }
+    }
 }
 
 async fn observe_pool_request(
-    State(observer): State<CacheCheckObserver>,
+    State(observer): State<CacheObserver>,
     request: Request,
 ) -> std::result::Result<Response, StatusCode> {
     let (mut parts, body) = request.into_parts();
-    let is_check = parts.method == Method::GET;
-    if is_check {
-        let active = observer.active.fetch_add(1, Ordering::SeqCst) + 1;
-        observer.peak.fetch_max(active, Ordering::SeqCst);
-        if observer.started.fetch_add(1, Ordering::SeqCst) < 3 {
-            tokio::time::timeout(Duration::from_secs(3), observer.barrier.wait())
-                .await
-                .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    let tracker = match parts.method {
+        Method::GET => &observer.checks,
+        Method::POST => &observer.uploads,
+        _ => return Err(StatusCode::METHOD_NOT_ALLOWED),
+    };
+    let active = tracker.active.fetch_add(1, Ordering::SeqCst) + 1;
+    tracker.peak.fetch_max(active, Ordering::SeqCst);
+    if tracker.started.fetch_add(1, Ordering::SeqCst) < 3 {
+        tokio::time::timeout(Duration::from_secs(3), tracker.barrier.wait())
+            .await
+            .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?;
     }
+    tokio::time::sleep(tracker.delay).await;
     parts.headers.remove(header::HOST);
     parts.headers.remove(header::CONNECTION);
     parts.headers.remove(header::TRANSFER_ENCODING);
@@ -547,9 +555,7 @@ async fn observe_pool_request(
         .send()
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if is_check {
-        observer.active.fetch_sub(1, Ordering::SeqCst);
-    }
+    tracker.active.fetch_sub(1, Ordering::SeqCst);
     let mut builder = Response::builder().status(response.status());
     let headers = builder.headers_mut().ok_or(StatusCode::BAD_GATEWAY)?;
     *headers = response.headers().clone();

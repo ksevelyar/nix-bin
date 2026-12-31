@@ -8,10 +8,10 @@
 - Compress NARs with Zstandard on the client and upload them with the metadata needed for Nix binary-cache compatibility.
 - Authenticate uploads and support use in GitHub Actions.
 - Report upload errors and support retrying failed uploads.
-- Show upload progress and speed in an interactive terminal.
+- Show the aggregate compressed upload speed in an interactive terminal.
 - Report each successfully uploaded store name and its compressed archive size.
 - Keep memory use bounded without buffering whole NARs in memory.
-- Allow users to configure concurrent cache checks; default to 10.
+- Allow users to configure concurrency for cache checks and uploads; default to 10.
 
 ## User Scenarios
 
@@ -63,16 +63,17 @@
 2. Set `NIX_BIN_UPLOAD_TOKEN` to the upload token and publish the path without a `--token` argument.
 3. Check that publishing succeeds and the path is available from the cache.
 
-### 8. User watches an upload in an interactive terminal
+### 8. User watches uploads in an interactive terminal
 
-1. Start an empty cache with upload credentials and create a store path. Arrange for the upload to take long enough to observe.
-2. Publish the path in an interactive terminal.
-3. Check that upload progress appears in the form `<store-name> <speed>/s`.
-4. Check that, after the upload succeeds, the progress line is replaced by a line in the form `<store-name> <compressed-size>`.
+1. Start an empty cache and create a closure with 3 paths. Arrange for the uploads to overlap and remain active long enough to observe.
+2. Publish the closure with `--pool 3` in an interactive terminal.
+3. Check that progress appears in the form `Uploading <speed>/s` and reflects the combined compressed upload rate.
+4. Check that each completed path is reported as `<store-name> <compressed-size>`.
+5. Check that the progress line is cleared when publishing completes.
 
-### 9. User configures the cache check pool
+### 9. User configures the pool
 
-1. Start a cache containing 6 paths from a 12-path closure. Arrange for cache metadata requests to remain open until 3 requests are in progress.
-2. Publish the closure with `--pool 3` and observe concurrent metadata requests.
-3. Check that the peak number of concurrent metadata requests is 3.
+1. Start a cache containing 6 paths from a 12-path closure. Arrange for cache checks and uploads to remain open until 3 requests are in progress.
+2. Publish the closure with `--pool 3` and observe both phases.
+3. Check that the peak concurrency is 3 for cache checks and 3 for uploads.
 4. Check that publishing succeeds and all 12 paths are available from the cache.

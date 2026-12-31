@@ -84,12 +84,15 @@ impl Cache {
         path: &str,
         metadata: Value,
         compressed: impl Stream<Item = io::Result<Bytes>> + Send + 'static,
-        uploaded: Arc<AtomicU64>,
+        total_uploaded: Arc<AtomicU64>,
     ) -> Result<u64> {
+        let uploaded = Arc::new(AtomicU64::new(0));
         let progress = Arc::clone(&uploaded);
         let stream = compressed.inspect(move |chunk| {
             if let Ok(chunk) = chunk {
-                progress.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                let size = chunk.len() as u64;
+                progress.fetch_add(size, Ordering::Relaxed);
+                total_uploaded.fetch_add(size, Ordering::Relaxed);
             }
         });
         let form = Form::new()
