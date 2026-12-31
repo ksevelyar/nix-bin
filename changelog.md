@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 * Check cache entries and upload paths concurrently, with concurrency configured by `--pool`.
 * Show aggregate upload speed in interactive terminals.
 
